@@ -49,6 +49,10 @@ pub enum SymbolCreationPolicy {
 }
 
 pub(crate) mod private {
+    use crate::lazy::encoding::Encoding;
+    use crate::write_config::WriteConfig;
+    use crate::IonResult;
+
     /// Prevents types outside the crate from implementing traits that extend it.
     // This trait exists only as a visibility constraint, so the compiler considers it dead code.
     #[allow(dead_code)]
@@ -59,6 +63,27 @@ pub(crate) mod private {
         /// The capacity, in bytes, that a managed writer requests for its data buffer when it is
         /// built.
         const INITIAL_DATA_BUFFER_CAPACITY: usize;
+    }
+
+    /// The crate-private half of [`LazyRawWriter`](super::LazyRawWriter): the operations a managed
+    /// writer uses to build its data writer and to write a raw writer's output and encoding
+    /// buffer to its own sink directly.
+    pub trait ManagedRawWriter<W> {
+        /// Builds a writer as [`LazyRawWriter::build`](super::LazyRawWriter::build) does, except
+        /// that it writes no stream prologue (such as an IVM) to `output`. A managed writer builds
+        /// its data writer this way, because its directive writer writes the prologue.
+        fn build_without_prologue<E: Encoding>(
+            config: WriteConfig<E>,
+            output: W,
+        ) -> IonResult<Self>
+        where
+            Self: Sized;
+
+        /// Returns the output and the buffer this writer encodes into, if that buffer is separate
+        /// from the output; otherwise `None`. The buffer's bytes follow the output's in the
+        /// stream. A managed writer writes both to its sink rather than having `flush` copy the
+        /// buffer into the output first.
+        fn output_and_encoding_buffer_mut(&mut self) -> Option<(&mut W, &mut Vec<u8>)>;
     }
 }
 
@@ -173,7 +198,9 @@ pub(crate) fn cap_retained_buffer<E: ManagedWriterEncoding>(
 pub trait Reusable: private::Sealed + Recycle {}
 
 /// An Ion writer without a symbol table.
-pub trait LazyRawWriter<W: Write>: SequenceWriter<Resources = W> {
+pub trait LazyRawWriter<W: Write>:
+    SequenceWriter<Resources = W> + private::ManagedRawWriter<W>
+{
     fn new(output: W) -> IonResult<Self>
     where
         Self: Sized;

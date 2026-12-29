@@ -6,6 +6,7 @@ use crate::constants::v1_0::system_symbol_ids;
 use crate::constants::MAX_READ_WRITE_DEPTH;
 use crate::element::element_writer::ElementWriter;
 use crate::lazy::encoder::annotation_seq::{AnnotationSeq, AnnotationsVec};
+use crate::lazy::encoder::private::ManagedRawWriter;
 use crate::lazy::encoder::text::v1_0::writer::LazyRawTextWriter_1_0;
 use crate::lazy::encoder::value_writer::internal::{FieldEncoder, MakeValueWriter};
 use crate::lazy::encoder::value_writer::{
@@ -265,7 +266,7 @@ struct WriterParts<E: Encoding, S: WriterStyle> {
 /// `Vec<u8>`-backed sub-writers, and the configuration for top-level values -- in the state a
 /// freshly constructed writer is in before its first `flush`: the `directive_writer` holds the
 /// encoding's construction prologue (an IVM for binary, nothing for text) and the `data_writer`'s
-/// IVM has been erased.
+/// output is empty.
 ///
 /// [`Writer::new`] and [`Writer::idle`] differ only in the sink they bind (and, for `new`, the initial
 /// `flush`), so they share this rather than each spelling the fields out and risking divergence.
@@ -280,12 +281,11 @@ fn build_parts<E: Encoding, S: WriterStyle>(
         config.clone(),
         Vec::with_capacity(initial_buffer_capacity::<E>(WriterRole::System)),
     )?;
-    let mut data_writer = S::RawWriter::<E, Vec<u8>>::build(
+    // Only the directive writer carries the prologue.
+    let data_writer = S::RawWriter::<E, Vec<u8>>::build_without_prologue(
         config,
         Vec::with_capacity(initial_buffer_capacity::<E>(WriterRole::Application)),
     )?;
-    // Erase the IVM that's created by default; only the directive writer carries the prologue.
-    data_writer.output_mut().clear();
     // TODO: LazyEncoder should define a method to construct a new symtab and/or macro table
     let symbols = WriterSymbolTable::new(E::ion_version());
     Ok(WriterParts {
@@ -483,13 +483,28 @@ impl<E: Encoding, Output: Write, S: WriterStyle> Writer<E, Output, S> {
             self.symbols.reset_num_pending();
         }
 
-        self.directive_writer.flush()?;
-        self.data_writer.flush()?;
-        write_all_pair(
-            &mut self.output,
-            self.directive_writer.output_mut(),
-            self.data_writer.output_mut(),
-        )?;
+        if let (Some((directive_output, directive_buffer)), Some((data_output, data_buffer))) = (
+            self.directive_writer.output_and_encoding_buffer_mut(),
+            self.data_writer.output_and_encoding_buffer_mut(),
+        ) {
+            // Binary: the encoding buffers are written to `output` from where they are, so each
+            // byte is copied once. The directive output holds the IVM until the first flush after
+            // `new` or `detach`; the data output stays empty.
+            write_all_drained(
+                &mut self.output,
+                [directive_output, directive_buffer, data_output, data_buffer],
+            )?;
+        } else {
+            self.directive_writer.flush()?;
+            self.data_writer.flush()?;
+            write_all_drained(
+                &mut self.output,
+                [
+                    self.directive_writer.output_mut(),
+                    self.data_writer.output_mut(),
+                ],
+            )?;
+        }
 
         self.output.flush()?;
         Ok(())
@@ -537,35 +552,37 @@ impl<E: Encoding, Output: Write, S: WriterStyle> Writer<E, Output, S> {
     }
 }
 
-/// Writes all of `first` and then all of `second` to `output` with vectored writes, retrying
-/// `Interrupted` errors. Before it returns, with or without an error, every byte that `output`
-/// accepted has been removed from the front of `first` or `second`, so a retry after an error
-/// writes each byte once, provided that nothing is added to either buffer before the retry: bytes
-/// added to `first` after an error inside `second` would be written between the part of `second`
-/// that was written and the rest of it. Makes no write call when both are empty, and passes
-/// `output` no empty buffer ahead of a non-empty one. A vectored write lets an `output` such as
-/// `Vec<u8>` reserve room for both at once.
-fn write_all_pair(
+/// Writes all of `buffers`, in order, to `output` with vectored writes, retrying `Interrupted`
+/// errors. Before it returns, with or without an error, every byte that `output` accepted has been
+/// removed from the front of the buffer it came from, so a retry after an error writes each byte
+/// once, provided that nothing is added to any buffer before the retry: bytes added to an earlier
+/// buffer after an error inside a later one would be written between the part of the later buffer
+/// that was written and the rest of it. Makes no write call when all are empty, and passes `output`
+/// no empty buffer. A vectored write lets an `output` such as `Vec<u8>` reserve room for all of
+/// them at once.
+fn write_all_drained<const N: usize>(
     output: &mut impl Write,
-    first: &mut Vec<u8>,
-    second: &mut Vec<u8>,
+    buffers: [&mut Vec<u8>; N],
 ) -> io::Result<()> {
-    let total = first.len() + second.len();
-    // The number of bytes of `first` followed by `second` that `output` has accepted.
+    let total: usize = buffers.iter().map(|buffer| buffer.len()).sum();
+    // The number of bytes of the concatenated buffers that `output` has accepted.
     let mut written = 0;
     let result = loop {
         if written == total {
             break Ok(());
         }
-        let result = if written < first.len() {
-            output.write_vectored(&[
-                io::IoSlice::new(&first[written..]),
-                io::IoSlice::new(second),
-            ])
-        } else {
-            output.write_vectored(&[io::IoSlice::new(&second[written - first.len()..])])
-        };
-        match result {
+        let mut slices = [io::IoSlice::new(&[]); N];
+        let mut num_slices = 0;
+        let mut skip = written;
+        for buffer in &buffers {
+            let start = skip.min(buffer.len());
+            skip -= start;
+            if start < buffer.len() {
+                slices[num_slices] = io::IoSlice::new(&buffer[start..]);
+                num_slices += 1;
+            }
+        }
+        match output.write_vectored(&slices[..num_slices]) {
             Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
             // An `output` that reports more bytes than it was given has taken all of them.
             Ok(n) => written += n.min(total - written),
@@ -573,9 +590,11 @@ fn write_all_pair(
             Err(error) => break Err(error),
         }
     };
-    let from_first = written.min(first.len());
-    first.drain(..from_first);
-    second.drain(..written - from_first);
+    for buffer in buffers {
+        let accepted = written.min(buffer.len());
+        buffer.drain(..accepted);
+        written -= accepted;
+    }
     result
 }
 
@@ -1100,7 +1119,6 @@ impl<S: SequenceWriter> ElementWriter for S {
 mod reuse_tests {
     use super::tests::assert_depth_error;
     use super::{IntoWriterConfig, Writer, WriterStyle};
-    use crate::binary::constants::v1_0::IVM;
     use crate::lazy::encoder::{LazyRawWriter, Reusable, IDLE_RETAIN_CAP, IDLE_SYMBOL_RETAIN_CAP};
     use crate::lazy::encoding::{BinaryEncoding_1_0, TextEncoding_1_0};
     use crate::{v1_0, Element, Encoding, IonData, IonResult, TextFormat, WriteConfig};
@@ -1125,15 +1143,6 @@ mod reuse_tests {
     ) -> IonResult<Vec<u8>> {
         let raw_writer = S::RawWriter::<E, Vec<u8>>::build(config.into_write_config(), vec![])?;
         Ok(raw_writer.output().clone())
-    }
-
-    /// The capacity of a `Vec` that was requested with none and then had the binary Ion 1.0 IVM
-    /// written to it. `Vec` does not specify how much it grows by, so this is measured rather than
-    /// hardcoded.
-    fn capacity_holding_ivm() -> usize {
-        let mut buffer = Vec::<u8>::new();
-        buffer.extend_from_slice(&IVM);
-        buffer.capacity()
     }
 
     fn idle_binary_writer() -> IonResult<Writer<BinaryEncoding_1_0, ()>> {
@@ -1261,36 +1270,34 @@ mod reuse_tests {
         Ok(())
     }
 
-    /// `detach` must also bound the sub-writers' backing `Vec`s, which grow to hold the largest
-    /// document encoded so far.
+    /// `detach` must also bound the directive writer's encoding buffer, which grows to hold the
+    /// largest local symbol table encoded so far.
     #[test]
-    fn detach_caps_retained_sub_writer_buffers() -> IonResult<()> {
-        let big = vec![0u8; IDLE_RETAIN_CAP * 2];
+    fn detach_caps_the_directive_encoding_buffer() -> IonResult<()> {
+        let huge_symbol = "x".repeat(IDLE_RETAIN_CAP * 2);
+        let fresh_directive_scratch_bytes = idle_binary_writer()?
+            .directive_writer
+            .retained_scratch_bytes();
 
         let mut writer = idle_binary_writer()?.attach(Vec::new());
-        writer.write(big.as_slice())?;
-        // `flush` copies the encoded value from the encoding buffer into the data writer's `Vec`,
-        // which is what grows its capacity. Precondition: it really did grow past the cap.
+        writer.write(Element::symbol(huge_symbol.as_str()))?;
+        // `flush` encodes the symbol table into the directive writer's encoding buffer and writes
+        // it from there. Precondition: the buffer really did grow past the cap.
         writer.flush()?;
         assert!(
-            writer.data_writer.output().capacity() > IDLE_RETAIN_CAP,
-            "data buffer did not exceed the retain cap before detach: {} bytes",
-            writer.data_writer.output().capacity()
+            writer.directive_writer.retained_scratch_bytes() > IDLE_RETAIN_CAP,
+            "directive encoding buffer did not exceed the retain cap before detach: {} bytes",
+            writer.directive_writer.retained_scratch_bytes()
         );
 
         let (idle, _bytes) = writer.detach();
-        assert!(
-            idle.data_writer.output().capacity() <= IDLE_RETAIN_CAP,
-            "detach retained an oversized data buffer: {} bytes",
-            idle.data_writer.output().capacity()
+        assert_eq!(
+            idle.directive_writer.retained_scratch_bytes(),
+            fresh_directive_scratch_bytes,
+            "detach retained an oversized directive encoding buffer instead of replacing it"
         );
-        // Only the data buffer is asserted on: this document puts nothing but a symbol table in the
-        // directive buffer, so it never approaches the cap and an assertion about it would hold no
-        // matter what `detach` did. `detach_retains_warm_capacity_for_a_mid_sized_document` covers the
-        // directive buffer's under-cap behavior, which is the one that has content here.
 
-        // Reuse after the buffer swap is still byte-identical, which also proves the re-seeded IVM
-        // landed in the replacement buffer.
+        // Reuse after the buffer swap is still byte-identical.
         let doc = Element::read_one(r#"{ a: 1, b: [2, 3], c: sym_c }"#)?;
         let mut writer = idle.attach(Vec::new());
         writer.write(&doc)?;
@@ -1304,33 +1311,16 @@ mod reuse_tests {
         Ok(())
     }
 
-    /// A data buffer that `detach` replaces comes back at the capacity `build_parts` requests for
-    /// it: none for binary, which copies its encoding buffer into it once per flush, and 512 bytes
-    /// for text, which appends to it piece by piece. A fresh text data buffer starts at that
-    /// capacity; a fresh binary one is larger because it keeps the allocation `Vec` made for the
-    /// IVM `build_parts` erases. The directive buffer is requested with no capacity, so a fresh one
-    /// holds only what the encoding's prologue allocated. The cases spell out the requested
-    /// capacities rather than naming the encodings' constants so that the test pins the policy.
-    #[rstest]
+    /// A text data buffer that `detach` replaces comes back at the 512 bytes `build_parts` requests
+    /// for it, the capacity a fresh one starts at. The directive buffer is requested with no
+    /// capacity, and text has no prologue, so a fresh one has none. The capacities are spelled out
+    /// rather than named by the encoding's constant so that the test pins the policy.
+    #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
-    #[case::binary_1_0(v1_0::Binary, capacity_holding_ivm(), capacity_holding_ivm(), 0)]
-    #[case::text_1_0(v1_0::Text, 512, 0, 512)]
-    fn detach_replaces_an_oversized_data_buffer_at_the_requested_capacity<E>(
-        #[case] encoding: E,
-        #[case] fresh_data_capacity: usize,
-        #[case] fresh_directive_capacity: usize,
-        #[case] replaced_capacity: usize,
-    ) -> IonResult<()>
-    where
-        E: Encoding + Into<WriteConfig<E>>,
-        E::Writer<Vec<u8>>: Reusable,
-    {
-        let fresh = Writer::<E, ()>::idle(encoding)?;
-        assert_eq!(fresh.data_writer.output().capacity(), fresh_data_capacity);
-        assert_eq!(
-            fresh.directive_writer.output().capacity(),
-            fresh_directive_capacity
-        );
+    fn text_detach_replaces_an_oversized_data_buffer_at_the_requested_capacity() -> IonResult<()> {
+        let fresh = Writer::<TextEncoding_1_0, ()>::idle(v1_0::Text)?;
+        assert_eq!(fresh.data_writer.output().capacity(), 512);
+        assert_eq!(fresh.directive_writer.output().capacity(), 0);
 
         let big = vec![0u8; IDLE_RETAIN_CAP * 2];
         let mut writer = fresh.attach(Vec::new());
@@ -1344,7 +1334,42 @@ mod reuse_tests {
         );
 
         let (idle, _bytes) = writer.detach();
-        assert_eq!(idle.data_writer.output().capacity(), replaced_capacity);
+        assert_eq!(idle.data_writer.output().capacity(), 512);
+        Ok(())
+    }
+
+    /// A binary managed writer builds its data writer without an IVM and writes its sub-writers'
+    /// encoding buffers straight to its sink, so its data writer's output buffer is never written
+    /// to: it stays empty, with no allocation, through a large document's `flush` and through
+    /// `detach`, and the reused writer's stream starts with one IVM, as a fresh writer's does.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn binary_flush_does_not_write_the_data_buffer() -> IonResult<()> {
+        let fresh = idle_binary_writer()?;
+        assert!(fresh.data_writer.output().is_empty());
+        assert_eq!(fresh.data_writer.output().capacity(), 0);
+
+        let big = vec![0u8; IDLE_RETAIN_CAP * 2];
+        let mut writer = fresh.attach(Vec::new());
+        writer.write(big.as_slice())?;
+        writer.flush()?;
+        assert!(writer.data_writer.output().is_empty());
+        assert_eq!(writer.data_writer.output().capacity(), 0);
+        assert_eq!(
+            Element::read_one(writer.output())?.expect_blob()?,
+            big.as_slice()
+        );
+
+        let (idle, _bytes) = writer.detach();
+        assert!(idle.data_writer.output().is_empty());
+        assert_eq!(idle.data_writer.output().capacity(), 0);
+
+        let doc = Element::read_one(r#"{ a: 1, b: [2, 3], c: sym_c }"#)?;
+        let mut writer = idle.attach(Vec::new());
+        writer.write(&doc)?;
+        writer.flush()?;
+        let (_idle, bytes) = writer.detach();
+        assert_eq!(bytes, encode_fresh(v1_0::Binary, &doc)?);
         Ok(())
     }
 
@@ -1428,17 +1453,18 @@ mod reuse_tests {
     }
 
     /// The flip side of the four cap tests, and the premise the whole API rests on: for a document
-    /// whose scratch memory, output buffers, and symbol table all stay UNDER their caps,
+    /// whose encoding buffers and symbol table all stay UNDER their caps,
     /// `detach` must leave that warm memory exactly as it found it. A regression that reallocated
     /// any of it on every `detach` would still encode correct documents -- and would make pooling
     /// pointless -- so only this test would catch it.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn detach_retains_warm_capacity_for_a_mid_sized_document() -> IonResult<()> {
-        // Big enough to grow the encoding buffer past its initial capacity and the data buffer past a
-        // fresh writer's, but far short of the cap at which either is released.
+        // Big enough to grow the data writer's encoding buffer past its initial capacity, but far
+        // short of the cap at which it is released.
         let mid_sized_blob = vec![0u8; 32 * 1024];
         // More symbols than a fresh table is sized for, fewer than the cap at which it is released.
+        // Their symbol table grows the directive writer's encoding buffer the same way.
         let fields = (0..IDLE_SYMBOL_RETAIN_CAP / 4)
             .map(|i| format!("field_{i}: {i}"))
             .collect::<Vec<_>>()
@@ -1447,8 +1473,7 @@ mod reuse_tests {
         let fresh_writer = idle_binary_writer()?;
         let fresh_symbol_capacity = fresh_writer.symbols.retained_capacity();
         let fresh_symbol_text_capacity = fresh_writer.symbols.retained_text_capacity();
-        let fresh_data_capacity = fresh_writer.data_writer.output().capacity();
-        let fresh_directive_capacity = fresh_writer.directive_writer.output().capacity();
+        let fresh_directive_scratch_bytes = fresh_writer.directive_writer.retained_scratch_bytes();
 
         let mut writer = idle_binary_writer()?.attach(Vec::new());
         writer.write(&doc)?;
@@ -1458,8 +1483,7 @@ mod reuse_tests {
         writer.flush()?;
 
         let scratch_bytes = writer.data_writer.retained_scratch_bytes();
-        let data_capacity = writer.data_writer.output().capacity();
-        let directive_capacity = writer.directive_writer.output().capacity();
+        let directive_scratch_bytes = writer.directive_writer.retained_scratch_bytes();
         let symbol_capacity = writer.symbol_table().retained_capacity();
         let symbol_text_capacity = writer.symbol_table().retained_text_capacity();
         // Preconditions: this document really did leave each retained allocation warmer than a
@@ -1471,12 +1495,9 @@ mod reuse_tests {
             "the document did not leave the scratch memory warm and under the cap: {scratch_bytes} bytes"
         );
         assert!(
-            data_capacity > fresh_data_capacity && data_capacity <= IDLE_RETAIN_CAP,
-            "the document did not leave the data buffer warm and under the cap: {data_capacity} bytes"
-        );
-        assert!(
-            directive_capacity > fresh_directive_capacity && directive_capacity <= IDLE_RETAIN_CAP,
-            "the document did not leave the directive buffer warm and under the cap: {directive_capacity} bytes"
+            directive_scratch_bytes > fresh_directive_scratch_bytes
+                && directive_scratch_bytes <= IDLE_RETAIN_CAP,
+            "the document did not leave the directive encoding buffer warm and under the cap: {directive_scratch_bytes} bytes"
         );
         assert!(
             symbol_capacity > fresh_symbol_capacity && symbol_capacity <= IDLE_SYMBOL_RETAIN_CAP,
@@ -1495,14 +1516,9 @@ mod reuse_tests {
             "detach replaced under-cap scratch memory instead of keeping it warm"
         );
         assert_eq!(
-            idle.data_writer.output().capacity(),
-            data_capacity,
-            "detach replaced an under-cap data buffer instead of keeping it warm"
-        );
-        assert_eq!(
-            idle.directive_writer.output().capacity(),
-            directive_capacity,
-            "detach replaced an under-cap directive buffer instead of keeping it warm"
+            idle.directive_writer.retained_scratch_bytes(),
+            directive_scratch_bytes,
+            "detach replaced an under-cap directive encoding buffer instead of keeping it warm"
         );
         assert_eq!(
             idle.symbols.retained_capacity(),
@@ -1667,6 +1683,7 @@ mod tests {
     use crate::constants::MAX_READ_WRITE_DEPTH;
     use crate::lazy::encoder::value_writer::{SequenceWriter, StructWriter, ValueWriter};
     use crate::lazy::encoder::value_writer_config::FieldNameEncoding;
+    use crate::lazy::encoder::Reusable;
     use crate::lazy::encoding::{BinaryEncoding_1_0, TextEncoding_1_0};
     use crate::text::whitespace_config::{CompactText, LinesText, PrettyText, RuntimeStyle};
     use crate::{
@@ -1734,27 +1751,56 @@ mod tests {
         }
     }
 
-    /// Has user symbols, so the stream has a local symbol table.
+    /// Has user symbols, so a binary stream has a local symbol table.
     const WITH_SYMBOL_TABLE: &str = "{foo: [bar, \"a longer string value\"], baz: 1}";
     /// Has only system symbols, so the stream has no local symbol table.
     const WITHOUT_SYMBOL_TABLE: &str = "{name: [1, \"a longer string value\"]}";
 
-    fn encode_to_vec(value: &Element) -> IonResult<Vec<u8>> {
-        let mut writer = Writer::new(v1_0::Binary, Vec::new())?;
+    fn encode_to_vec<E: Encoding>(
+        config: impl IntoWriterConfig<E, RuntimeStyle>,
+        value: &Element,
+    ) -> IonResult<Vec<u8>> {
+        let mut writer = Writer::new(config, Vec::new())?;
         writer.write(value)?;
         writer.close()
+    }
+
+    /// A writer built by `Writer::new`, which writes the construction prologue to `output`.
+    fn new_writer<E>(encoding: E, output: ShortWrites) -> IonResult<Writer<E, ShortWrites>>
+    where
+        E: Encoding + IntoWriterConfig<E, RuntimeStyle>,
+    {
+        Writer::new(encoding, output)
+    }
+
+    /// A writer that has encoded a document and been detached, so its sub-writers have been
+    /// recycled. Its first flush writes the construction prologue to `output`.
+    fn reused_writer<E>(encoding: E, output: ShortWrites) -> IonResult<Writer<E, ShortWrites>>
+    where
+        E: Encoding + IntoWriterConfig<E, RuntimeStyle>,
+        E::Writer<Vec<u8>>: Reusable,
+    {
+        let mut writer = Writer::idle(encoding)?.attach(Vec::new());
+        writer.write(Element::read_one(WITH_SYMBOL_TABLE)?)?;
+        writer.flush()?;
+        let (idle, _bytes) = writer.detach();
+        Ok(idle.attach(output))
     }
 
     /// `flush` writes the local symbol table and the data completely, and exactly once, to a sink
     /// that takes them a few bytes at a time.
     #[rstest]
-    fn flush_survives_short_writes(
+    fn flush_survives_short_writes<E>(
+        #[values(v1_0::Binary, v1_0::Text)] encoding: E,
         #[values(1, 3, 1000)] limit: usize,
         #[values(WITH_SYMBOL_TABLE, WITHOUT_SYMBOL_TABLE)] text: &str,
-    ) -> IonResult<()> {
+    ) -> IonResult<()>
+    where
+        E: Encoding + IntoWriterConfig<E, RuntimeStyle>,
+    {
         let value = Element::read_one(text)?;
-        let expected = encode_to_vec(&value)?;
-        let mut writer = Writer::new(v1_0::Binary, ShortWrites::new(limit, None))?;
+        let expected = encode_to_vec(encoding, &value)?;
+        let mut writer = Writer::new(encoding, ShortWrites::new(limit, None))?;
         writer.write(&value)?;
         let actual = writer.close()?;
         assert_eq!(actual.bytes, expected);
@@ -1762,24 +1808,39 @@ mod tests {
     }
 
     /// When the sink fails partway through a `flush`, retrying the `flush` writes the rest, with no
-    /// byte repeated or lost, wherever the failure falls: in the local symbol table, between it
-    /// and the data, or in the data.
+    /// byte repeated or lost, wherever the failure falls. A binary writer's first flush after
+    /// `detach` writes from up to three non-empty buffers: the IVM, the local symbol table (empty
+    /// for `WITHOUT_SYMBOL_TABLE`), and the data. A new binary writer has already written the IVM,
+    /// and a text writer writes no IVM or local symbol table.
     #[rstest]
     #[case::whole_buffers(1000)]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     #[case::three_bytes(3)]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     #[case::one_byte(1)]
-    fn flush_retried_after_an_error_writes_each_byte_once(
+    fn flush_retried_after_an_error_writes_each_byte_once<E>(
         #[case] limit: usize,
+        #[values(v1_0::Binary, v1_0::Text)] encoding: E,
+        #[values(new_writer, reused_writer)] make_writer: fn(
+            E,
+            ShortWrites,
+        )
+            -> IonResult<Writer<E, ShortWrites>>,
         #[values(WITH_SYMBOL_TABLE, WITHOUT_SYMBOL_TABLE)] text: &str,
-    ) -> IonResult<()> {
+    ) -> IonResult<()>
+    where
+        E: Encoding + IntoWriterConfig<E, RuntimeStyle>,
+        E::Writer<Vec<u8>>: Reusable,
+    {
         let value = Element::read_one(text)?;
-        let expected = encode_to_vec(&value)?;
-        // The writer's constructor flushes the IVM.
-        let ivm_len = Writer::new(v1_0::Binary, Vec::new())?.output().len();
-        for fail_at in ivm_len..expected.len() {
-            let mut writer = Writer::new(v1_0::Binary, ShortWrites::new(limit, Some(fail_at)))?;
+        let expected = encode_to_vec(encoding, &value)?;
+        // A new binary writer's constructor flushes the IVM.
+        let written_before_flush = make_writer(encoding, ShortWrites::new(limit, None))?
+            .output()
+            .bytes
+            .len();
+        for fail_at in written_before_flush..expected.len() {
+            let mut writer = make_writer(encoding, ShortWrites::new(limit, Some(fail_at)))?;
             writer.write(&value)?;
             assert!(writer.flush().is_err(), "fail_at {fail_at}");
             let actual = writer.close()?;
@@ -1789,9 +1850,14 @@ mod tests {
     }
 
     /// A `flush` with nothing to write makes no write call.
-    #[test]
-    fn flush_with_nothing_buffered_does_not_write() -> IonResult<()> {
-        let mut writer = Writer::new(v1_0::Binary, ShortWrites::new(1000, None))?;
+    #[rstest]
+    fn flush_with_nothing_buffered_does_not_write<E>(
+        #[values(v1_0::Binary, v1_0::Text)] encoding: E,
+    ) -> IonResult<()>
+    where
+        E: Encoding + IntoWriterConfig<E, RuntimeStyle>,
+    {
+        let mut writer = Writer::new(encoding, ShortWrites::new(1000, None))?;
         let num_calls = writer.output().num_calls;
         writer.flush()?;
         assert_eq!(writer.output().num_calls, num_calls);

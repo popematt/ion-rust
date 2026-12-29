@@ -2,7 +2,7 @@ use std::io::Write;
 
 use delegate::delegate;
 
-use crate::lazy::encoder::private::Sealed;
+use crate::lazy::encoder::private::{ManagedRawWriter, Sealed};
 use crate::lazy::encoder::text::v1_0::value_writer::{Separator, TextValueWriter_1_0};
 use crate::lazy::encoder::value_writer::internal::MakeValueWriter;
 use crate::lazy::encoder::value_writer::SequenceWriter;
@@ -96,6 +96,18 @@ impl<S: TextStyle> Recycle for LazyRawTextWriter_1_0<Vec<u8>, S> {
 }
 
 impl<W: Write, S: TextStyle> Sealed for LazyRawTextWriter_1_0<W, S> {}
+
+impl<W: Write, S: TextStyle> ManagedRawWriter<W> for LazyRawTextWriter_1_0<W, S> {
+    /// The same as `build`: a text 1.0 writer writes no prologue.
+    fn build_without_prologue<E: Encoding>(config: WriteConfig<E>, output: W) -> IonResult<Self> {
+        <Self as LazyRawWriter<W>>::build(config, output)
+    }
+
+    /// `None`: a text writer encodes straight into its output.
+    fn output_and_encoding_buffer_mut(&mut self) -> Option<(&mut W, &mut Vec<u8>)> {
+        None
+    }
+}
 
 impl<W: Write, S: TextStyle> SequenceWriter for LazyRawTextWriter_1_0<W, S> {
     type Resources = W;

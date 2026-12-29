@@ -166,10 +166,8 @@ impl Encoding for BinaryEncoding_1_0 {
 }
 
 impl ManagedWriterEncoding for BinaryEncoding_1_0 {
-    // The binary writer encodes into its encoding buffer and copies the result into this buffer
-    // with one write per flush, so the buffer grows straight to the size of what is flushed rather
-    // than in small steps. A fresh data buffer still holds the small allocation of the IVM that
-    // `LazyRawBinaryWriter_1_0::new` writes and `build_parts` erases.
+    // The managed writer builds the binary data writer without an IVM and writes its encoding
+    // buffer straight to its sink, so this buffer is never written to and never allocates.
     const INITIAL_DATA_BUFFER_CAPACITY: usize = 0;
 }
 

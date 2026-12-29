@@ -4,7 +4,7 @@ use std::io::Write;
 use crate::binary::constants::v1_0::IVM as IVM_1_0;
 use crate::lazy::encoder::binary::v1_0::value_writer::BinaryValueWriter_1_0;
 use crate::lazy::encoder::binary::v1_0::DEFAULT_ENCODING_BUFFER_SIZE;
-use crate::lazy::encoder::private::Sealed;
+use crate::lazy::encoder::private::{ManagedRawWriter, Sealed};
 use crate::lazy::encoder::value_writer::internal::MakeValueWriter;
 use crate::lazy::encoder::value_writer::SequenceWriter;
 use crate::lazy::encoder::write_as_ion::WriteAsIon;
@@ -51,8 +51,9 @@ impl Recycle for LazyRawBinaryWriter_1_0<Vec<u8>> {
         // the "discards unflushed content" contract self-enforcing: capping the buffer below may
         // replace it outright, and the IVM re-seed must land in an otherwise empty buffer.
         self.output.clear();
-        // Bound the output buffer too; it grew to hold the largest document this writer encoded.
-        // This must precede the IVM below, because replacing the buffer would drop it.
+        // Bound the output buffer too. The managed writer writes this writer's encoding buffer
+        // straight to its sink, so the output holds at most the IVM and this cap is only a guard.
+        // It must precede the IVM below, because replacing the buffer would drop it.
         cap_retained_buffer::<BinaryEncoding_1_0>(&mut self.output, role);
         if role == WriterRole::System {
             // A freshly built binary writer emits the IVM (see `new`); re-seed it so the reused
@@ -87,10 +88,15 @@ impl<W: Write> LazyRawBinaryWriter_1_0<W> {
         // Write the Ion 1.0 IVM
         output.write_all(&IVM_1_0)?;
         // Construct the writer
-        Ok(Self {
+        Ok(Self::without_version_marker(output))
+    }
+
+    /// Constructs a new binary writer without writing an IVM to `output`.
+    fn without_version_marker(output: W) -> Self {
+        Self {
             output,
             encoding_buffer: Vec::with_capacity(DEFAULT_ENCODING_BUFFER_SIZE),
-        })
+        }
     }
 
     /// Writes the given Rust value to the output stream as a top-level value.
@@ -129,6 +135,21 @@ impl<W: Write> LazyRawBinaryWriter_1_0<W> {
 }
 
 impl<W: Write> Sealed for LazyRawBinaryWriter_1_0<W> {}
+
+impl<W: Write> ManagedRawWriter<W> for LazyRawBinaryWriter_1_0<W> {
+    fn build_without_prologue<E: Encoding>(config: WriteConfig<E>, output: W) -> IonResult<Self> {
+        match config.kind() {
+            WriteConfigKind::Text(_) => {
+                unreachable!("Text writer can not be created from binary encoding")
+            }
+            WriteConfigKind::Binary(_) => Ok(Self::without_version_marker(output)),
+        }
+    }
+
+    fn output_and_encoding_buffer_mut(&mut self) -> Option<(&mut W, &mut Vec<u8>)> {
+        Some((&mut self.output, &mut self.encoding_buffer))
+    }
+}
 
 impl<W: Write> LazyRawWriter<W> for LazyRawBinaryWriter_1_0<W> {
     fn new(output: W) -> IonResult<Self> {
