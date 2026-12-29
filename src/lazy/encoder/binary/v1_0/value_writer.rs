@@ -116,9 +116,8 @@ impl<'value> BinaryValueWriter_1_0<'value> {
         match value.as_overflowing_int().magnitude_ref() {
             Magnitude::Small(small) => match u64::try_from(small) {
                 Ok(small) => {
-                    // Zero is written with one magnitude byte, `0x00`.
-                    let (magnitude, length) = left_aligned_be_bytes(small);
-                    self.push_header_and_magnitude(type_descriptor, (magnitude, length.max(1)));
+                    // Zero has no magnitude bytes.
+                    self.push_header_and_magnitude(type_descriptor, left_aligned_be_bytes(small));
                     Ok(())
                 }
                 Err(_) => {
@@ -465,9 +464,8 @@ mod tests {
     /// decoded `Element`s, and the reader accepts zero-padded magnitudes, so nothing else in this
     /// module would notice if the magnitude stopped being trimmed to its minimal length.
     #[rstest]
-    // Zero is written as an explicit `0x00` magnitude byte (unlike `write_i64(0)`, which emits a
-    // bare `0x20`).
-    #[case::zero(Int::from(0i64), &[0x21, 0x00])]
+    // Zero has no magnitude bytes, as with `write_i64(0)`.
+    #[case::zero(Int::from(0i64), &[0x20])]
     // The 127/128 boundary: Ion 1.0 stores the sign in the type descriptor, not the magnitude, so
     // 128 still fits in one magnitude byte.
     #[case::one_hundred_twenty_seven(Int::from(127i64), &[0x21, 0x7F])]
