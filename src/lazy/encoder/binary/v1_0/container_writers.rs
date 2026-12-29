@@ -134,7 +134,7 @@ pub(crate) fn write_annotations_prefix(
                 );
             }
         };
-        VarUInt::write_u64(buffer, sid as u64)?;
+        VarUInt::push_u64(buffer, sid as u64);
     }
     let sids_length = buffer.len() - sids_start;
     let annot_length_size = VarUInt::encoded_size_of(sids_length as u64);
@@ -398,7 +398,7 @@ impl FieldEncoder for BinaryStructWriter_1_0<'_> {
                 );
             }
         };
-        VarUInt::write_u64(self.container_writer.encoding.buffer, sid as u64)?;
+        VarUInt::push_u64(self.container_writer.encoding.buffer, sid as u64);
         Ok(())
     }
 }

@@ -125,6 +125,45 @@ impl VarUInt {
         }}
     }
 
+    /// Appends `magnitude` to `buffer` as a VarUInt. Unlike [`write_u64`](Self::write_u64), it
+    /// writes to a `Vec`, so it cannot fail. One-byte values are written inline.
+    #[inline]
+    pub(crate) fn push_u64(buffer: &mut Vec<u8>, magnitude: u64) {
+        if magnitude < 1 << 7 {
+            buffer.push(END_FLAG | magnitude as u8);
+        } else {
+            Self::push_multi_byte_u64(buffer, magnitude);
+        }
+    }
+
+    /// The two-byte-and-longer part of [`push_u64`](Self::push_u64). The arms repeat those of
+    /// [`write_u64`](Self::write_u64), which is kept separate so that changes here cannot affect
+    /// its generated code.
+    // Out of line because that measured faster than inlining when most values fit in one byte.
+    #[inline(never)]
+    fn push_multi_byte_u64(buffer: &mut Vec<u8>, magnitude: u64) {
+        let m = magnitude;
+        if m < 1 << 14 {
+            buffer.extend_from_slice(&var_uint!(m, 7));
+        } else if m < 1 << 21 {
+            buffer.extend_from_slice(&var_uint!(m, 14, 7));
+        } else if m < 1 << 28 {
+            buffer.extend_from_slice(&var_uint!(m, 21, 14, 7));
+        } else {
+            cold_path! {{
+                match Self::encoded_size_of(m) {
+                    5 => buffer.extend_from_slice(&var_uint!(m, 28, 21, 14, 7)),
+                    6 => buffer.extend_from_slice(&var_uint!(m, 35, 28, 21, 14, 7)),
+                    7 => buffer.extend_from_slice(&var_uint!(m, 42, 35, 28, 21, 14, 7)),
+                    8 => buffer.extend_from_slice(&var_uint!(m, 49, 42, 35, 28, 21, 14, 7)),
+                    9 => buffer.extend_from_slice(&var_uint!(m, 56, 49, 42, 35, 28, 21, 14, 7)),
+                    _ => buffer
+                        .extend_from_slice(&var_uint!(m, 63, 56, 49, 42, 35, 28, 21, 14, 7)),
+                }
+            }}
+        }
+    }
+
     /// Returns the magnitude of the unsigned integer
     #[inline(always)]
     pub fn value(&self) -> usize {
@@ -270,5 +309,42 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[rstest]
+    #[case::zero(0)]
+    #[case::one_byte_max(127)]
+    #[case::two_bytes_min(128)]
+    #[case::two_bytes_max(16_383)]
+    #[case::three_bytes_min(16_384)]
+    #[case::three_bytes_max((1 << 21) - 1)]
+    #[case::four_bytes_min(1 << 21)]
+    #[case::four_bytes_max((1 << 28) - 1)]
+    #[case::five_bytes_min(1 << 28)]
+    #[case::five_bytes_max((1 << 35) - 1)]
+    #[case::six_bytes_min(1 << 35)]
+    #[case::six_bytes_max((1 << 42) - 1)]
+    #[case::seven_bytes_min(1 << 42)]
+    #[case::seven_bytes_max((1 << 49) - 1)]
+    #[case::eight_bytes_min(1 << 49)]
+    #[case::eight_bytes_max((1 << 56) - 1)]
+    #[case::nine_bytes_min(1 << 56)]
+    #[case::nine_bytes_max((1 << 63) - 1)]
+    #[case::ten_bytes_min(1 << 63)]
+    #[case::u64_max(u64::MAX)]
+    fn push_u64_appends_reference_encoding(#[case] value: u64) {
+        let prefix = [0xAB, 0xCD];
+        let mut buffer = prefix.to_vec();
+        VarUInt::push_u64(&mut buffer, value);
+        assert_eq!(
+            &buffer[..prefix.len()],
+            prefix,
+            "prefix changed for {value}"
+        );
+        assert_eq!(
+            &buffer[prefix.len()..],
+            reference_var_uint(value).as_slice(),
+            "encoding mismatch for {value}"
+        );
     }
 }
