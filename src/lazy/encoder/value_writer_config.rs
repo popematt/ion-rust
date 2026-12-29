@@ -1,3 +1,5 @@
+use crate::lazy::encoder::Encoder;
+
 /// Configuration options available to Ion 1.1 value writers.
 ///
 /// The default configuration aligns closely with Ion 1.0's encoding. All symbols, field names, and
@@ -62,7 +64,10 @@ pub enum ContainerEncoding {
 //   1. It makes code setting these options a bit more obvious/self-documenting.
 //   2. It leaves the door open to adding distinctive new options to each individually.
 
-/// Configuration options for encoding a struct field name.
+/// Configuration options for encoding a symbol value.
+///
+/// An encoding without text tokens, such as binary Ion 1.0, writes every symbol value as a symbol
+/// ID regardless of this setting, adding new symbol values to the symbol table.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 pub enum SymbolValueEncoding {
@@ -78,6 +83,9 @@ pub enum SymbolValueEncoding {
 }
 
 /// Configuration options for encoding an annotations sequence.
+///
+/// An encoding without text tokens, such as binary Ion 1.0, writes every annotation as a symbol ID
+/// regardless of this setting, adding new annotations to the symbol table.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 pub enum AnnotationsEncoding {
@@ -93,6 +101,9 @@ pub enum AnnotationsEncoding {
 }
 
 /// Configuration options for encoding a struct field name.
+///
+/// An encoding without text tokens, such as binary Ion 1.0, writes every field name as a symbol ID
+/// regardless of this setting, adding new field names to the symbol table.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 #[allow(clippy::enum_variant_names)]
@@ -236,6 +247,38 @@ impl ValueWriterConfig {
         }
     }
 
+    // The three `*_for` getters below return the encoding that a writer for `E` uses. An encoding
+    // without text tokens, such as binary Ion 1.0, rejects symbol text, so it writes every symbol
+    // token as a symbol ID whatever the configuration. The branch is resolved at compile time, so
+    // such a writer does not read the configured setting.
+
+    /// The field name encoding that a writer for `E` uses with this configuration.
+    pub(crate) const fn field_name_encoding_for<E: Encoder>(&self) -> FieldNameEncoding {
+        if E::SUPPORTS_TEXT_TOKENS {
+            self.field_name_encoding()
+        } else {
+            FieldNameEncoding::SymbolIds
+        }
+    }
+
+    /// The annotations encoding that a writer for `E` uses with this configuration.
+    pub(crate) const fn annotations_encoding_for<E: Encoder>(&self) -> AnnotationsEncoding {
+        if E::SUPPORTS_TEXT_TOKENS {
+            self.annotations_encoding()
+        } else {
+            AnnotationsEncoding::SymbolIds
+        }
+    }
+
+    /// The symbol value encoding that a writer for `E` uses with this configuration.
+    pub(crate) const fn symbol_value_encoding_for<E: Encoder>(&self) -> SymbolValueEncoding {
+        if E::SUPPORTS_TEXT_TOKENS {
+            self.symbol_value_encoding()
+        } else {
+            SymbolValueEncoding::SymbolIds
+        }
+    }
+
     /// Returns `true` if this value writer will write nested containers with a delimited encoding.
     pub const fn has_delimited_containers(&self) -> bool {
         matches!(self.container_encoding(), ContainerEncoding::Delimited)
@@ -270,8 +313,8 @@ impl ValueWriterConfig {
         self.with_field(ANNOTATIONS_SHIFT, annotations_encoding.code())
     }
 
-    /// If this value writer is used to write a struct, the struct be configured to encode its
-    /// field names according to the specified t`field_name_encoding`.
+    /// If this value writer is used to write a struct, the struct encodes its field names according
+    /// to `field_name_encoding`.
     pub const fn with_field_name_encoding(self, field_name_encoding: FieldNameEncoding) -> Self {
         self.with_field(FIELD_NAME_SHIFT, field_name_encoding.code())
     }

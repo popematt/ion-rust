@@ -657,7 +657,10 @@ impl<V: ValueWriter> AnnotatableWriter for ApplicationValueWriter<'_, V> {
         Self: 'a,
     {
         let mut annotations = annotations.into_annotations_vec();
-        match self.value_writer_config.annotations_encoding() {
+        match self
+            .value_writer_config
+            .annotations_encoding_for::<V::Encoding>()
+        {
             AnnotationsEncoding::SymbolIds => {
                 // Intern all text so everything we write is a symbol ID
                 self.intern_all_annotations(&mut annotations)?
@@ -838,7 +841,7 @@ impl<'value, V: ValueWriter> ValueWriter for ApplicationValueWriter<'value, V> {
                 SymbolId(symbol_id)
             }
             Text(text) => {
-                match value_writer_config.symbol_value_encoding() {
+                match value_writer_config.symbol_value_encoding_for::<V::Encoding>() {
                     SymbolIds => SymbolId(symbols.get_or_add(text)?),
                     NewSymbolsAsInlineText => {
                         // If the text is in the symbol table, use the symbol ID. Otherwise, use the text itself.
@@ -903,7 +906,7 @@ impl<'value, V: ValueWriter> ApplicationStructWriter<'value, V> {
         }
     }
 
-    // Generally useful, but currently only called in unit tests.
+    // Within the crate, only unit tests call this; it is public under `experimental-reader-writer`.
     #[cfg_attr(not(feature = "experimental-reader-writer"), allow(dead_code))]
     pub fn with_field_name_encoding(mut self, field_name_encoding: FieldNameEncoding) -> Self {
         self.value_writer_config = self
@@ -954,20 +957,23 @@ impl<V: ValueWriter> FieldEncoder for ApplicationStructWriter<'_, V> {
 
         // From here on, we're dealing with text.
 
+        let field_name_encoding = self
+            .value_writer_config
+            .field_name_encoding_for::<V::Encoding>();
+
         // If the struct writer is configured to write field names as text, do that.
-        if self.value_writer_config.field_name_encoding() == FieldNameEncoding::InlineText {
+        if field_name_encoding == FieldNameEncoding::InlineText {
             return self.raw_struct_writer.encode_field_name(text);
         }
 
-        let token: RawSymbolRef<'_> =
-            if self.value_writer_config.field_name_encoding() == FieldNameEncoding::SymbolIds {
-                self.symbols.get_or_add(text)?.into()
-            } else {
-                match self.symbols.sid_for(text) {
-                    Some(sid) => sid.into(),
-                    None => text.into(),
-                }
-            };
+        let token: RawSymbolRef<'_> = if field_name_encoding == FieldNameEncoding::SymbolIds {
+            self.symbols.get_or_add(text)?.into()
+        } else {
+            match self.symbols.sid_for(text) {
+                Some(sid) => sid.into(),
+                None => text.into(),
+            }
+        };
 
         // Finally, encode the field name using the selected token representation
         self.raw_struct_writer.encode_field_name(token)
@@ -1654,8 +1660,13 @@ mod reuse_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{max_write_depth_exceeded_message, BinaryWriter_1_0, TextWriter_1_0, WriterStyle};
+    use super::{
+        max_write_depth_exceeded_message, BinaryWriter_1_0, IntoWriterConfig, TextWriter_1_0,
+        WriterStyle,
+    };
     use crate::constants::MAX_READ_WRITE_DEPTH;
+    use crate::lazy::encoder::value_writer::{SequenceWriter, StructWriter, ValueWriter};
+    use crate::lazy::encoder::value_writer_config::FieldNameEncoding;
     use crate::lazy::encoding::{BinaryEncoding_1_0, TextEncoding_1_0};
     use crate::text::whitespace_config::{CompactText, LinesText, PrettyText, RuntimeStyle};
     use crate::{
@@ -1812,6 +1823,51 @@ mod tests {
         let bytes = writer.close()?;
         let expected = [&[0xE0, 0x01, 0x00, 0xEA], bytes_after_ivm].concat();
         assert_eq!(bytes, expected, "{ion}");
+        Ok(())
+    }
+
+    /// The IVM, `$ion_symbol_table::{imports: $ion_symbol_table, symbols: ["foo"]}`, then
+    /// `{$10: 1}`.
+    const BINARY_FOO_STRUCT: &[u8] = &[
+        0xE0, 0x01, 0x00, 0xEA, 0xEC, 0x81, 0x83, 0xD9, 0x86, 0x71, 0x03, 0x87, 0xB4, 0x83, b'f',
+        b'o', b'o', 0xD3, 0x8A, 0x21, 0x01,
+    ];
+
+    /// A struct writer's field name encoding applies to text, but binary writes every field name as
+    /// a SID whatever the setting. The name is in the symbol table before the struct is written,
+    /// so the text case shows that `InlineText` writes it inline anyway.
+    #[rstest]
+    #[case::binary_symbol_ids(v1_0::Binary, FieldNameEncoding::SymbolIds, BINARY_FOO_STRUCT)]
+    #[case::binary_inline_text(v1_0::Binary, FieldNameEncoding::InlineText, BINARY_FOO_STRUCT)]
+    #[case::binary_new_symbols_as_inline_text(
+        v1_0::Binary,
+        FieldNameEncoding::NewSymbolsAsInlineText,
+        BINARY_FOO_STRUCT
+    )]
+    // The local symbol table defines `foo`, and the field name is still text.
+    #[case::text_inline_text(
+        v1_0::Text,
+        FieldNameEncoding::InlineText,
+        b"$3::{$6: $3, $7: [\"foo\", ], } {foo: 1, } "
+    )]
+    fn struct_writer_field_name_encoding<E>(
+        #[case] encoding: E,
+        #[case] field_name_encoding: FieldNameEncoding,
+        #[case] expected: &[u8],
+    ) -> IonResult<()>
+    where
+        E: Encoding + IntoWriterConfig<E, RuntimeStyle>,
+    {
+        let mut writer = Writer::new(encoding, Vec::new())?;
+        writer.symbols.get_or_add("foo")?;
+        let mut struct_writer = writer
+            .value_writer()
+            .struct_writer()?
+            .with_field_name_encoding(field_name_encoding);
+        struct_writer.write("foo", 1)?;
+        struct_writer.close()?;
+        let bytes = writer.close()?;
+        assert_eq!(bytes, expected, "{}", String::from_utf8_lossy(&bytes));
         Ok(())
     }
 
